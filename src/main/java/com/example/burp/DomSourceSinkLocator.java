@@ -15,6 +15,7 @@ import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
 
 import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
+import javax.swing.table.TableRowSorter;
 import java.awt.*;
 import java.awt.datatransfer.StringSelection;
 import java.io.BufferedWriter;
@@ -41,6 +42,13 @@ public class DomSourceSinkLocator implements BurpExtension {
     private JLabel statusLabel;
     private JTabbedPane suiteTabs;
     private JCheckBox autoProxyScan;
+    private JCheckBox inScopeOnly;
+    private JLabel resultsCount;
+    private TableRowSorter<DefaultTableModel> findingsSorter;
+    private static final int RESOURCE_URL_MODEL_COLUMN = 8;
+    private String inputContextBody;
+    private String inputContextPageUrl = "—";
+    private String inputContextResourceUrl;
     private volatile boolean autoProxyScanEnabled = true;
     private final AtomicInteger proxyResponsesScanned = new AtomicInteger();
     private final AtomicInteger proxyFindingsAdded = new AtomicInteger();
@@ -56,6 +64,7 @@ public class DomSourceSinkLocator implements BurpExtension {
         SwingUtilities.invokeLater(() -> buildUi(api));
         api.userInterface().registerContextMenuItemsProvider(new SourceContextMenuProvider());
         api.http().registerHttpHandler(new AutomaticProxyScanner());
+        api.scope().registerScopeChangeHandler(change -> SwingUtilities.invokeLater(() -> refreshScopeFilter(api)));
         api.logging().logToOutput("DOM-source-sink-locator loaded.");
     }
 
@@ -75,20 +84,23 @@ public class DomSourceSinkLocator implements BurpExtension {
         controls.add(scan); controls.add(clear); controls.add(sample);
         statusLabel = new JLabel("Paste HTML/JavaScript or send a Burp response here.");
         scan.addActionListener(e -> analyzePastedText());
-        clear.addActionListener(e -> { inputArea.setText(""); tableModel.setRowCount(0); statusLabel.setText("Cleared."); });
-        sample.addActionListener(e -> inputArea.setText(sampleInput()));
+        clear.addActionListener(e -> { inputArea.setText(""); inputContextBody = null; inputContextPageUrl = "—"; inputContextResourceUrl = null; tableModel.setRowCount(0); statusLabel.setText("Cleared."); });
+        sample.addActionListener(e -> { inputContextBody = null; inputContextPageUrl = "—"; inputContextResourceUrl = null; inputArea.setText(sampleInput()); });
         inputPanel.add(controls, BorderLayout.NORTH);
         inputPanel.add(new JScrollPane(inputArea), BorderLayout.CENTER);
         inputPanel.add(statusLabel, BorderLayout.SOUTH);
 
         JPanel results = new JPanel(new BorderLayout());
-        String[] columns = {"Source", "Candidate sink(s) in response", "Signal", "Location", "Code snippet", "Why it matters", "Trace next"};
+        String[] columns = {"Source", "Candidate sink(s) in response", "Signal", "Resource URL / line", "Page URL (Referer)", "Code snippet", "Why it matters", "Trace next", "Resource URL (internal)"};
         tableModel = new DefaultTableModel(columns, 0) {
             @Override public boolean isCellEditable(int row, int column) { return false; }
         };
         findingsTable = new JTable(tableModel);
         findingsTable.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
-        int[] widths = {190, 230, 90, 250, 420, 280, 350};
+        findingsTable.removeColumn(findingsTable.getColumnModel().getColumn(RESOURCE_URL_MODEL_COLUMN));
+        findingsSorter = new TableRowSorter<>(tableModel);
+        findingsTable.setRowSorter(findingsSorter);
+        int[] widths = {190, 230, 90, 300, 300, 420, 280, 350};
         for (int i = 0; i < widths.length; i++) findingsTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
 
         JPanel resultControls = new JPanel(new FlowLayout(FlowLayout.LEFT));
@@ -100,7 +112,15 @@ public class DomSourceSinkLocator implements BurpExtension {
             autoProxyScanEnabled = autoProxyScan.isSelected();
             statusLabel.setText(autoProxyScanEnabled ? "Automatic Proxy response scanning enabled." : "Automatic Proxy response scanning paused.");
         });
+        inScopeOnly = new JCheckBox("In Scope Only", true);
+        inScopeOnly.setToolTipText("Show only response URLs in Burp Target Scope. Uncheck to show all findings, including unknown URLs.");
+        inScopeOnly.addActionListener(e -> refreshScopeFilter(api));
+        resultsCount = new JLabel();
+        findingsSorter.addRowSorterListener(e -> updateResultsCount());
+        tableModel.addTableModelListener(e -> SwingUtilities.invokeLater(this::updateResultsCount));
         resultControls.add(copy); resultControls.add(export); resultControls.add(exportCsv); resultControls.add(autoProxyScan);
+        resultControls.add(inScopeOnly); resultControls.add(resultsCount);
+        refreshScopeFilter(api);
         copy.addActionListener(e -> copySelected());
         export.addActionListener(e -> copyAll());
         exportCsv.addActionListener(e -> exportCsv());
@@ -110,6 +130,20 @@ public class DomSourceSinkLocator implements BurpExtension {
         tabs.addTab("Sources/Sinks/postMessage", results);
         root.add(tabs, BorderLayout.CENTER);
         api.userInterface().registerSuiteTab("DOM-source-sink-locator", root);
+    }
+
+    private void refreshScopeFilter(MontoyaApi api) {
+        if (findingsSorter == null || inScopeOnly == null) return;
+        findingsSorter.setRowFilter(inScopeOnly.isSelected()
+                ? ScopeResultsFilter.forResourceColumn(RESOURCE_URL_MODEL_COLUMN, api.scope()::isInScope)
+                : null);
+        updateResultsCount();
+    }
+
+    private void updateResultsCount() {
+        if (resultsCount != null) {
+            resultsCount.setText(findingsTable.getRowCount() + " of " + tableModel.getRowCount() + " results");
+        }
     }
 
     private class SourceContextMenuProvider implements ContextMenuItemsProvider {
@@ -141,6 +175,9 @@ public class DomSourceSinkLocator implements BurpExtension {
             return;
         }
         inputArea.setText(content.toString());
+        inputContextBody = selected.size() == 1 ? content.toString() : null;
+        inputContextPageUrl = selected.size() == 1 ? headerOrDash(selected.get(0).request().headerValue("Referer")) : "—";
+        inputContextResourceUrl = selected.size() == 1 ? selected.get(0).request().url() : null;
         suiteTabs.setSelectedIndex(0);
         statusLabel.setText("Loaded " + loaded + " response body/bodies into Input. Click Find DOM Sources to analyze.");
     }
@@ -151,8 +188,10 @@ public class DomSourceSinkLocator implements BurpExtension {
         if (selected != null) for (HttpRequestResponse rr : selected) {
             HttpResponse response = rr.response();
             if (response == null) continue;
-            List<Finding> found = analyze(response.bodyToString(), "response:" + rr.request().url());
-            addFindings(found); count += found.size();
+            String resourceUrl = rr.request().url();
+            List<Finding> found = analyze(response.bodyToString(), "response:" + resourceUrl,
+                    headerOrDash(rr.request().headerValue("Referer")));
+            addFindings(found, resourceUrl); count += found.size();
         }
         statusLabel.setText("Scanned selected response bodies. Source/sink indicators: " + count + ".");
     }
@@ -177,16 +216,21 @@ public class DomSourceSinkLocator implements BurpExtension {
                 return ResponseReceivedAction.continueWith(responseReceived);
             }
             String url;
+            String pageUrl;
             try {
-                url = responseReceived.initiatingRequest().url();
+                var request = responseReceived.initiatingRequest();
+                url = request.url();
+                pageUrl = headerOrDash(request.headerValue("Referer"));
             } catch (RuntimeException ex) {
                 url = "Proxy response #" + responseReceived.messageId();
+                pageUrl = "—";
             }
             final String responseUrl = url;
+            final String referringPageUrl = pageUrl;
             proxyResponsesScanned.incrementAndGet();
 
             scanExecutor.submit(() -> {
-                List<Finding> found = analyze(body, "proxy:" + responseUrl);
+                List<Finding> found = analyze(body, "proxy:" + responseUrl, referringPageUrl);
                 found.removeIf(f -> f.signal.equals("INFO"));
                 if (found.isEmpty()) return;
                 SwingUtilities.invokeLater(() -> {
@@ -194,7 +238,7 @@ public class DomSourceSinkLocator implements BurpExtension {
                     int available = MAX_TABLE_ROWS - tableModel.getRowCount();
                     if (available > 0) {
                         List<Finding> visible = found.size() > available ? found.subList(0, available) : found;
-                        addFindings(visible);
+                        addFindings(visible, responseUrl);
                         proxyFindingsAdded.addAndGet(visible.size());
                     }
                     if (statusLabel != null) {
@@ -218,9 +262,13 @@ public class DomSourceSinkLocator implements BurpExtension {
         String text = inputArea.getText();
         if (text == null || text.isBlank()) { statusLabel.setText("Nothing to scan."); return; }
         tableModel.setRowCount(0);
-        String body = extractBody(text);
-        List<Finding> found = analyze(body, "pasted-input");
-        addFindings(found);
+        boolean knownContext = inputContextBody != null && inputContextBody.equals(text);
+        String body = knownContext ? text : extractBody(text);
+        String pageUrl = knownContext ? inputContextPageUrl : "—";
+        String resourceUrl = knownContext ? inputContextResourceUrl : null;
+        // Keep the original context for repeat scans of unchanged input.
+        List<Finding> found = analyze(body, resourceUrl == null ? "pasted-input" : "response:" + resourceUrl, pageUrl);
+        addFindings(found, resourceUrl);
         statusLabel.setText("Scan complete. Source/sink indicators: " + found.size() + ". These are leads, not confirmed vulnerabilities.");
     }
 
@@ -232,37 +280,41 @@ public class DomSourceSinkLocator implements BurpExtension {
     }
 
     private List<Finding> analyze(String text, String location) {
+        return analyze(text, location, "—");
+    }
+
+    private List<Finding> analyze(String text, String location, String pageUrl) {
         List<Finding> found = new ArrayList<>();
         List<SinkCandidate> sinks = findSinks(text);
         String sinkSummary = sinks.isEmpty() ? "—" : String.join("; ", sinks.stream().map(s -> s.name).distinct().toList())
                 + " (same response; flow unverified)";
         // Patterns are intentionally indicators: static matching cannot prove controllability or execution.
-        add(found, text, location, "URL location", "HIGH", "(?i)(?:window\\s*\\.\\s*)?location\\s*\\.\\s*(?:search|hash|href|pathname|(?:host|hostname|origin|protocol))", "URL-controlled data may be available to client-side code.", "Place a unique marker in the query/hash/path and trace its runtime value.", sinkSummary);
-        add(found, text, location, "document URL", "MED", "(?i)document\\s*\\.\\s*(?:URL|documentURI|baseURI|referrer)", "The current or referring URL can carry attacker-controlled input.", "Test query, fragment, path, and referrer values separately; follow transformations.", sinkSummary);
-        add(found, text, location, "URLSearchParams", "HIGH", "(?is)(?:new\\s+)?URLSearchParams\\s*\\([^)]{0,180}\\)|(?:searchParams|URLSearchParams)\\s*\\.\\s*get(?:All)?\\s*\\(", "Query parameters are being parsed by JavaScript.", "Set a canary parameter and trace the returned value into later DOM operations.", sinkSummary);
-        add(found, text, location, "postMessage data", "HIGH", "(?is)(?:addEventListener\\s*\\(\\s*['\"]message['\"]|onmessage\\s*=)[^;{}]{0,500}|(?:event|e|message)\\s*\\.\\s*data", "Cross-window message data may be controlled by another frame or window.", "Inspect the full handler, origin/source checks, data validation, and any downstream use.", sinkSummary);
-        add(found, text, location, "window.name", "MED", "(?i)(?:window\\s*\\.\\s*name|window\\s*\\[\\s*['\"]name['\"]\\s*\\])", "Window name can persist across navigation and may be set by an opener.", "Check the actual read site and whether a value survives navigation into this page.", sinkSummary);
-        add(found, text, location, "document.referrer", "MED", "(?i)document\\s*\\.\\s*referrer", "Referrer content can be influenced by navigation context, subject to browser policy.", "Determine whether a controllable referrer is read and how it is used.", sinkSummary);
-        add(found, text, location, "Web Storage", "MED", "(?i)(?:localStorage|sessionStorage)\\s*\\.\\s*(?:getItem|key)\\s*\\(|(?:localStorage|sessionStorage)\\s*\\[[^]]+\\]", "Stored values may be writable by earlier app flows or other scripts on the origin.", "Identify who can write the key, then trace reads to a sensitive DOM operation.", sinkSummary);
-        add(found, text, location, "Cookie read", "LOW", "(?i)document\\s*\\.\\s*cookie\\b", "JavaScript-readable cookies can be an input source, depending on cookie flags and app behavior.", "Check whether the value is attacker-writable and where it flows; HttpOnly cookies are not readable here.", sinkSummary);
-        add(found, text, location, "DOM value/attribute", "MED", "(?i)(?:\\.value|\\.textContent|\\.innerText|\\.getAttribute\\s*\\(|\\.dataset(?:\\.[A-Za-z_$][\\w$]*)?)", "Values read from DOM nodes or attributes can be influenced by page content or user interaction.", "Trace the specific node and identify whether untrusted content can set its value/attribute.", sinkSummary);
-        add(found, text, location, "Network response data", "LOW", "(?i)(?:response|responseText|\\.json\\s*\\(|\\.text\\s*\\(\\s*\\)|\\.data)\\b", "Network-derived data may be attacker-controlled if it includes user content or untrusted API fields.", "Follow the specific response property; do not treat every response as attacker-controlled.", sinkSummary);
-        add(found, text, location, "Framework route/query", "MED", "(?i)(?:route|router|activatedRoute)\\s*\\.(?:queryParams|params|query)|useSearchParams\\s*\\(|useParams\\s*\\(", "Framework routing state may expose URL parameters to application code.", "Trace the returned parameter through component state and rendering.", sinkSummary);
+        add(found, text, location, pageUrl, "URL location", "HIGH", "(?i)(?:window\\s*\\.\\s*)?location\\s*\\.\\s*(?:search|hash|href|pathname|(?:host|hostname|origin|protocol))", "URL-controlled data may be available to client-side code.", "Place a unique marker in the query/hash/path and trace its runtime value.", sinkSummary);
+        add(found, text, location, pageUrl, "document URL", "MED", "(?i)document\\s*\\.\\s*(?:URL|documentURI|baseURI|referrer)", "The current or referring URL can carry attacker-controlled input.", "Test query, fragment, path, and referrer values separately; follow transformations.", sinkSummary);
+        add(found, text, location, pageUrl, "URLSearchParams", "HIGH", "(?is)(?:new\\s+)?URLSearchParams\\s*\\([^)]{0,180}\\)|(?:searchParams|URLSearchParams)\\s*\\.\\s*get(?:All)?\\s*\\(", "Query parameters are being parsed by JavaScript.", "Set a canary parameter and trace the returned value into later DOM operations.", sinkSummary);
+        add(found, text, location, pageUrl, "postMessage data", "HIGH", "(?is)(?:addEventListener\\s*\\(\\s*['\"]message['\"]|onmessage\\s*=)[^;{}]{0,500}|(?:event|e|message)\\s*\\.\\s*data", "Cross-window message data may be controlled by another frame or window.", "Inspect the full handler, origin/source checks, data validation, and any downstream use.", sinkSummary);
+        add(found, text, location, pageUrl, "window.name", "MED", "(?i)(?:window\\s*\\.\\s*name|window\\s*\\[\\s*['\"]name['\"]\\s*\\])", "Window name can persist across navigation and may be set by an opener.", "Check the actual read site and whether a value survives navigation into this page.", sinkSummary);
+        add(found, text, location, pageUrl, "document.referrer", "MED", "(?i)document\\s*\\.\\s*referrer", "Referrer content can be influenced by navigation context, subject to browser policy.", "Determine whether a controllable referrer is read and how it is used.", sinkSummary);
+        add(found, text, location, pageUrl, "Web Storage", "MED", "(?i)(?:localStorage|sessionStorage)\\s*\\.\\s*(?:getItem|key)\\s*\\(|(?:localStorage|sessionStorage)\\s*\\[[^]]+\\]", "Stored values may be writable by earlier app flows or other scripts on the origin.", "Identify who can write the key, then trace reads to a sensitive DOM operation.", sinkSummary);
+        add(found, text, location, pageUrl, "Cookie read", "LOW", "(?i)document\\s*\\.\\s*cookie\\b", "JavaScript-readable cookies can be an input source, depending on cookie flags and app behavior.", "Check whether the value is attacker-writable and where it flows; HttpOnly cookies are not readable here.", sinkSummary);
+        add(found, text, location, pageUrl, "DOM value/attribute", "MED", "(?i)(?:\\.value|\\.textContent|\\.innerText|\\.getAttribute\\s*\\(|\\.dataset(?:\\.[A-Za-z_$][\\w$]*)?)", "Values read from DOM nodes or attributes can be influenced by page content or user interaction.", "Trace the specific node and identify whether untrusted content can set its value/attribute.", sinkSummary);
+        add(found, text, location, pageUrl, "Network response data", "LOW", "(?i)(?:response|responseText|\\.json\\s*\\(|\\.text\\s*\\(\\s*\\)|\\.data)\\b", "Network-derived data may be attacker-controlled if it includes user content or untrusted API fields.", "Follow the specific response property; do not treat every response as attacker-controlled.", sinkSummary);
+        add(found, text, location, pageUrl, "Framework route/query", "MED", "(?i)(?:route|router|activatedRoute)\\s*\\.(?:queryParams|params|query)|useSearchParams\\s*\\(|useParams\\s*\\(", "Framework routing state may expose URL parameters to application code.", "Trace the returned parameter through component state and rendering.", sinkSummary);
 
         for (SinkCandidate sink : sinks) {
             int line = lineNumber(text, sink.start);
             String snippet = excerpt(text, sink.start, sink.end);
-            found.add(new Finding("—", sink.name, "SINK", location + ":" + line, snippet,
+            found.add(new Finding("—", sink.name, "SINK", location + ":" + line, pageUrl, snippet,
                     "Candidate DOM/code-execution sink detected; its argument may or may not be attacker-controlled.",
                     "Trace arguments backward to a source and verify runtime behavior."));
         }
-        if (found.isEmpty()) found.add(new Finding("—", "—", "INFO", location,
+        if (found.isEmpty()) found.add(new Finding("—", "—", "INFO", location, pageUrl,
                 "No configured source or sink patterns matched.", "This scanner uses static text patterns and may miss minified, indirect, or framework-specific flows.",
                 "Try the JavaScript response directly, use DOM Invader, and inspect runtime behavior."));
         return dedupe(found);
     }
 
-    private void add(List<Finding> found, String text, String location, String kind, String signal,
+    private void add(List<Finding> found, String text, String location, String pageUrl, String kind, String signal,
                      String regex, String why, String next, String sinkSummary) {
         Matcher matcher = Pattern.compile(regex).matcher(text);
         while (matcher.find()) {
@@ -271,7 +323,7 @@ public class DomSourceSinkLocator implements BurpExtension {
             String snippet = excerpt(text, start, end);
             int line = lineNumber(text, matcher.start());
             found.add(new Finding(sourceExpression(kind, matcher.group()), sinkSummary, signal,
-                    location + ":" + line, snippet, why, next));
+                    location + ":" + line, pageUrl, snippet, why, next));
         }
     }
 
@@ -349,10 +401,11 @@ public class DomSourceSinkLocator implements BurpExtension {
         return out;
     }
 
-    private void addFindings(List<Finding> findings) {
+    private void addFindings(List<Finding> findings, String resourceUrl) {
         for (Finding f : findings) {
             Vector<String> row = new Vector<>();
-            row.add(f.source); row.add(f.sink); row.add(f.signal); row.add(f.location); row.add(f.snippet); row.add(f.why); row.add(f.next);
+            row.add(f.source); row.add(f.sink); row.add(f.signal); row.add(f.location); row.add(f.pageUrl);
+            row.add(f.snippet); row.add(f.why); row.add(f.next); row.add(resourceUrl);
             tableModel.addRow(row);
         }
     }
@@ -360,22 +413,24 @@ public class DomSourceSinkLocator implements BurpExtension {
     private void copySelected() {
         int row = findingsTable.getSelectedRow();
         if (row < 0) { statusLabel.setText("Select a source row first."); return; }
+        row = findingsTable.convertRowIndexToModel(row);
         StringBuilder out = new StringBuilder();
-        for (int c = 0; c < tableModel.getColumnCount(); c++) out.append(tableModel.getColumnName(c)).append(": ").append(tableModel.getValueAt(row, c)).append('\n');
+        for (int c = 0; c < RESOURCE_URL_MODEL_COLUMN; c++) out.append(tableModel.getColumnName(c)).append(": ").append(tableModel.getValueAt(row, c)).append('\n');
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(out.toString()), null);
         statusLabel.setText("Selected source copied to clipboard.");
     }
 
     private void copyAll() {
         StringBuilder out = new StringBuilder();
-        for (int c = 0; c < tableModel.getColumnCount(); c++) { if (c > 0) out.append('\t'); out.append(tableModel.getColumnName(c)); }
+        for (int c = 0; c < RESOURCE_URL_MODEL_COLUMN; c++) { if (c > 0) out.append('\t'); out.append(tableModel.getColumnName(c)); }
         out.append('\n');
-        for (int r = 0; r < tableModel.getRowCount(); r++) {
-            for (int c = 0; c < tableModel.getColumnCount(); c++) { if (c > 0) out.append('\t'); out.append(String.valueOf(tableModel.getValueAt(r, c)).replace('\t', ' ')); }
+        for (int viewRow = 0; viewRow < findingsTable.getRowCount(); viewRow++) {
+            int r = findingsTable.convertRowIndexToModel(viewRow);
+            for (int c = 0; c < RESOURCE_URL_MODEL_COLUMN; c++) { if (c > 0) out.append('\t'); out.append(String.valueOf(tableModel.getValueAt(r, c)).replace('\t', ' ')); }
             out.append('\n');
         }
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(out.toString()), null);
-        statusLabel.setText("All source indicators copied as TSV.");
+        statusLabel.setText("Visible source indicators copied as TSV.");
     }
 
     private void exportCsv() {
@@ -391,19 +446,20 @@ public class DomSourceSinkLocator implements BurpExtension {
             if (choice != JOptionPane.YES_OPTION) return;
         }
         try (BufferedWriter writer = Files.newBufferedWriter(output, StandardCharsets.UTF_8)) {
-            for (int c = 0; c < tableModel.getColumnCount(); c++) {
+            for (int c = 0; c < RESOURCE_URL_MODEL_COLUMN; c++) {
                 if (c > 0) writer.write(',');
                 writer.write(csvCell(tableModel.getColumnName(c)));
             }
             writer.write("\r\n");
-            for (int r = 0; r < tableModel.getRowCount(); r++) {
-                for (int c = 0; c < tableModel.getColumnCount(); c++) {
+            for (int viewRow = 0; viewRow < findingsTable.getRowCount(); viewRow++) {
+                int r = findingsTable.convertRowIndexToModel(viewRow);
+                for (int c = 0; c < RESOURCE_URL_MODEL_COLUMN; c++) {
                     if (c > 0) writer.write(',');
                     writer.write(csvCell(String.valueOf(tableModel.getValueAt(r, c))));
                 }
                 writer.write("\r\n");
             }
-            statusLabel.setText("Exported " + tableModel.getRowCount() + " rows to CSV.");
+            statusLabel.setText("Exported " + findingsTable.getRowCount() + " rows to CSV.");
         } catch (IOException ex) {
             statusLabel.setText("CSV export failed: " + ex.getMessage());
         }
@@ -412,6 +468,10 @@ public class DomSourceSinkLocator implements BurpExtension {
     private String csvCell(String value) {
         String safe = value == null ? "" : value;
         return "\"" + safe.replace("\"", "\"\"") + "\"";
+    }
+
+    private String headerOrDash(String value) {
+        return value == null || value.isBlank() ? "—" : value.trim();
     }
 
     private String truncate(String text, int max) { return text.length() <= max ? text : text.substring(0, max) + "..."; }
@@ -427,9 +487,9 @@ public class DomSourceSinkLocator implements BurpExtension {
     }
 
     private static class Finding {
-        final String source, sink, signal, location, snippet, why, next;
-        Finding(String source, String sink, String signal, String location, String snippet, String why, String next) {
-            this.source = source; this.sink = sink; this.signal = signal; this.location = location;
+        final String source, sink, signal, location, pageUrl, snippet, why, next;
+        Finding(String source, String sink, String signal, String location, String pageUrl, String snippet, String why, String next) {
+            this.source = source; this.sink = sink; this.signal = signal; this.location = location; this.pageUrl = pageUrl;
             this.snippet = snippet; this.why = why; this.next = next;
         }
     }
